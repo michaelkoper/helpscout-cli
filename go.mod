@@ -1,4 +1,4 @@
-module helpscout
+module github.com/michaelkoper/helpscout-cli
 
 go 1.25.5
 
