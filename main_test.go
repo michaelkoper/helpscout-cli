@@ -1,0 +1,183 @@
+package main
+
+import (
+	"bytes"
+	"encoding/json"
+	"fmt"
+	"net/http"
+	"net/http/httptest"
+	"net/url"
+	"strings"
+	"testing"
+)
+
+// newTestServer points apiBase/tokenURL/cacheDir at a fake Help Scout for the
+// duration of one test. handler receives every non-token request.
+func newTestServer(t *testing.T, handler http.HandlerFunc) (server *httptest.Server, tokenCalls *int) {
+	t.Helper()
+	calls := 0
+	mux := http.NewServeMux()
+	mux.HandleFunc("/oauth2/token", func(w http.ResponseWriter, r *http.Request) {
+		calls++
+		if r.Method != http.MethodPost {
+			t.Errorf("token request method = %s, want POST", r.Method)
+		}
+		if err := r.ParseForm(); err != nil {
+			t.Fatal(err)
+		}
+		if got := r.PostForm.Get("grant_type"); got != "client_credentials" {
+			t.Errorf("grant_type = %q, want client_credentials", got)
+		}
+		fmt.Fprintf(w, `{"access_token":"tok-%d","token_type":"bearer","expires_in":172800}`, calls)
+	})
+	mux.HandleFunc("/", handler)
+	srv := httptest.NewServer(mux)
+	t.Cleanup(srv.Close)
+
+	oldAPI, oldToken, oldCache := apiBase, tokenURL, cacheDir
+	apiBase = srv.URL
+	tokenURL = srv.URL + "/oauth2/token"
+	cacheDir = t.TempDir()
+	t.Cleanup(func() { apiBase, tokenURL, cacheDir = oldAPI, oldToken, oldCache })
+
+	t.Setenv("HELPSCOUT_APP_ID", "test-id")
+	t.Setenv("HELPSCOUT_APP_SECRET", "test-secret")
+	return srv, &calls
+}
+
+func TestTokenIsCachedAcrossRequests(t *testing.T) {
+	_, tokenCalls := newTestServer(t, func(w http.ResponseWriter, r *http.Request) {
+		fmt.Fprint(w, `{"_embedded":{"mailboxes":[]}}`)
+	})
+
+	for i := 0; i < 3; i++ {
+		if _, err := get("/mailboxes", nil); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if *tokenCalls != 1 {
+		t.Errorf("token endpoint called %d times, want 1 (token should be cached)", *tokenCalls)
+	}
+}
+
+func TestExpiredCachedTokenIsRetriedOnce(t *testing.T) {
+	_, tokenCalls := newTestServer(t, func(w http.ResponseWriter, r *http.Request) {
+		// Only the freshly minted second token is accepted, simulating a
+		// cached token that was revoked server-side.
+		if r.Header.Get("Authorization") != "Bearer tok-2" {
+			w.WriteHeader(http.StatusUnauthorized)
+			fmt.Fprint(w, `{"error":"invalid_token"}`)
+			return
+		}
+		fmt.Fprint(w, `{"_embedded":{"mailboxes":[]}}`)
+	})
+
+	// Prime the cache with tok-1.
+	if _, err := fetchToken(); err != nil {
+		t.Fatal(err)
+	}
+	body, err := get("/mailboxes", nil)
+	if err != nil {
+		t.Fatalf("get after revoked token: %v", err)
+	}
+	if !strings.Contains(string(body), "mailboxes") {
+		t.Errorf("unexpected body: %s", body)
+	}
+	if *tokenCalls != 2 {
+		t.Errorf("token endpoint called %d times, want 2", *tokenCalls)
+	}
+}
+
+func TestFetchConversationsPaginatesUntilLimit(t *testing.T) {
+	var requestedPages []string
+	_, _ = newTestServer(t, func(w http.ResponseWriter, r *http.Request) {
+		page := r.URL.Query().Get("page")
+		requestedPages = append(requestedPages, page)
+		conversations := `[{"id":1,"number":101},{"id":2,"number":102}]`
+		fmt.Fprintf(w, `{"_embedded":{"conversations":%s},"page":{"number":%s,"totalPages":3}}`, conversations, page)
+	})
+
+	convs, err := fetchConversations(url.Values{}, 5)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(convs) != 5 {
+		t.Errorf("got %d conversations, want 5", len(convs))
+	}
+	if len(requestedPages) != 3 || requestedPages[0] != "1" || requestedPages[2] != "3" {
+		t.Errorf("requested pages = %v, want [1 2 3]", requestedPages)
+	}
+}
+
+func TestFetchConversationsStopsAtLastPage(t *testing.T) {
+	pages := 0
+	_, _ = newTestServer(t, func(w http.ResponseWriter, r *http.Request) {
+		pages++
+		fmt.Fprint(w, `{"_embedded":{"conversations":[{"id":1,"number":101}]},"page":{"number":1,"totalPages":1}}`)
+	})
+
+	convs, err := fetchConversations(url.Values{}, 50)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(convs) != 1 {
+		t.Errorf("got %d conversations, want 1", len(convs))
+	}
+	if pages != 1 {
+		t.Errorf("made %d page requests, want 1", pages)
+	}
+}
+
+func TestPrintConversationTable(t *testing.T) {
+	raw := json.RawMessage(`{
+		"id": 2513,
+		"number": 421,
+		"subject": "Cannot export proposal as PDF",
+		"status": "active",
+		"createdAt": "2026-07-08T09:14:00Z",
+		"primaryCustomer": {"first": "Jane", "last": "Doe", "email": "jane@example.com"}
+	}`)
+	var buf bytes.Buffer
+	printConversationTable(&buf, []json.RawMessage{raw})
+
+	out := buf.String()
+	for _, want := range []string{"NUMBER", "421", "active", "Jane Doe", "Cannot export proposal as PDF"} {
+		if !strings.Contains(out, want) {
+			t.Errorf("table output missing %q:\n%s", want, out)
+		}
+	}
+}
+
+func TestCustomerLabelFallsBackToEmail(t *testing.T) {
+	var c conversation
+	c.PrimaryCustomer.Email = "jane@example.com"
+	if got := customerLabel(c); got != "jane@example.com" {
+		t.Errorf("customerLabel = %q, want email fallback", got)
+	}
+}
+
+func TestStripHTML(t *testing.T) {
+	cases := []struct{ in, want string }{
+		{"<p>Hello <b>world</b></p>", "Hello world"},
+		{"line one<br>line two<br/>line three", "line one\nline two\nline three"},
+		{"<div>a</div><div>b</div>", "a\nb"},
+		{"&amp; &lt;tags&gt; stay text", "& <tags> stay text"},
+		{"<p>a</p>\n\n\n<p>b</p>", "a\n\nb"},
+	}
+	for _, tc := range cases {
+		if got := stripHTML(tc.in); got != tc.want {
+			t.Errorf("stripHTML(%q) = %q, want %q", tc.in, got, tc.want)
+		}
+	}
+}
+
+func TestTruncate(t *testing.T) {
+	if got := truncate("short", 10); got != "short" {
+		t.Errorf("truncate short = %q", got)
+	}
+	long := strings.Repeat("a", 70)
+	got := truncate(long, 60)
+	if len([]rune(got)) != 60 || !strings.HasSuffix(got, "…") {
+		t.Errorf("truncate long = %q (%d runes)", got, len([]rune(got)))
+	}
+}

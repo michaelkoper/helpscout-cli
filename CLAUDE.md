@@ -1,0 +1,47 @@
+# CLAUDE.md
+
+Internal Go CLI wrapping the [Help Scout Inbox API 2.0](https://developer.helpscout.com/mailbox-api/) (`https://api.helpscout.net/v2`). Used to fetch the latest support tickets from the Nusii Help Scout account.
+
+## Build & run
+
+```bash
+go build -o helpscout .
+./helpscout <command>
+```
+
+## Auth
+
+OAuth2 **client credentials** flow (internal app, no user consent step). Two env vars, stored in `.env` (gitignored):
+
+- `HELPSCOUT_APP_ID` — from Help Scout: Your Profile → My Apps → Create My App
+- `HELPSCOUT_APP_SECRET` — same app
+
+`godotenv` loads `.env` automatically. `.env.example` is the template. Never commit `.env` or print tokens.
+
+Access tokens last 2 days and Help Scout asks that you only mint a new one after expiry, so the token is cached at `os.UserCacheDir()/helpscout-cli/token.json` (0600). A 401 on a cached token clears the cache and retries once with a fresh token.
+
+## Supported commands
+
+- `mailboxes` — GET `/v2/mailboxes`, table of id/name/email (needed to find `--mailbox` IDs)
+- `latest [--mailbox --status --limit --json]` — GET `/v2/conversations` sorted `createdAt desc`, default `--status=all --limit=10`
+- `conversations [...latest flags, --tag --assigned-to --modified-since --query --sort --order]` — full filter passthrough
+- `show <id> [--json]` — GET `/v2/conversations/{id}?embed=threads`; renders threads as plain text (HTML stripped), oldest first
+
+`latest`/`conversations` paginate server pages until `--limit` rows are collected. `--json` prints the raw conversation objects (a JSON array), so nothing is lost versus the API response.
+
+## Known gaps
+
+- **Read-only.** No reply/note/status-change endpoints. Write requests also count double against the rate limit — keep it read-only unless there's a real need.
+- **No 429 backoff.** The API returns `X-RateLimit-Retry-After` on throttle; the CLI just surfaces the error. Interactive use won't hit limits (they're hundreds of requests/minute per account).
+- **`show` takes the conversation `id`, not the ticket `number`.** The `id` is the first column's source (`latest --json` shows both). Lookup by number: `conversations` + API's `number` param isn't wired to a flag yet.
+- **HTML stripping is regex-based** — good enough for email bodies, not a real HTML parser. `--json` has the original markup.
+
+## Architecture
+
+Single `main.go`, stdlib + `godotenv` only (same style as the Fathom and GSC CLI siblings). Subcommand dispatch via `os.Args[1]` + per-command `flag.NewFlagSet`; `newListFlags` shares `--mailbox/--status/--limit/--json` between `latest` and `conversations`. Responses are HAL JSON — conversations are kept as `json.RawMessage` and only the table columns are typed. Keep it flat — no cobra/viper.
+
+`main_test.go` covers token caching, the 401 retry, pagination, and rendering via `httptest` — `apiBase`/`tokenURL`/`cacheDir` are vars so tests can point them at the fake server.
+
+## Siblings
+
+`~/code/cli/fathom/` (Fathom Analytics) and `~/code/cli/gsc/` (Google Search Console) are the same shape and style. Keep structural changes in sync across the three.
