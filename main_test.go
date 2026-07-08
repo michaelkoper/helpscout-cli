@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"encoding/json"
 	"fmt"
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"net/url"
@@ -125,6 +126,37 @@ func TestFetchConversationsStopsAtLastPage(t *testing.T) {
 	}
 	if pages != 1 {
 		t.Errorf("made %d page requests, want 1", pages)
+	}
+}
+
+func TestCloseSendsStatusPatch(t *testing.T) {
+	var gotMethod, gotPath, gotContentType, gotBody string
+	_, _ = newTestServer(t, func(w http.ResponseWriter, r *http.Request) {
+		gotMethod = r.Method
+		gotPath = r.URL.Path
+		gotContentType = r.Header.Get("Content-Type")
+		b, _ := io.ReadAll(r.Body)
+		gotBody = string(b)
+		w.WriteHeader(http.StatusNoContent)
+	})
+
+	payload, _ := json.Marshal(map[string]string{"op": "replace", "path": "/status", "value": "closed"})
+	if _, err := request(http.MethodPatch, "/conversations/2513", nil, payload); err != nil {
+		t.Fatal(err)
+	}
+	if gotMethod != http.MethodPatch {
+		t.Errorf("method = %s, want PATCH", gotMethod)
+	}
+	if gotPath != "/conversations/2513" {
+		t.Errorf("path = %s, want /conversations/2513", gotPath)
+	}
+	if gotContentType != "application/json" {
+		t.Errorf("Content-Type = %q, want application/json", gotContentType)
+	}
+	for _, want := range []string{`"op":"replace"`, `"path":"/status"`, `"value":"closed"`} {
+		if !strings.Contains(gotBody, want) {
+			t.Errorf("body missing %s: %s", want, gotBody)
+		}
 	}
 }
 

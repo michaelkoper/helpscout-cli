@@ -29,6 +29,8 @@ go build -o helpscout .
 ./helpscout latest --status=active            # only active tickets
 ./helpscout show 2513                         # read one ticket with its threads
 ./helpscout show 2513 --json                  # raw JSON, threads embedded
+./helpscout close 2513                        # close a ticket
+./helpscout close 2513 --status=active        # ...or reopen it
 
 # full filter set
 ./helpscout conversations --tag=bug --order=asc --modified-since=2026-07-01T00:00:00Z
@@ -43,7 +45,7 @@ Uses the OAuth2 **client credentials** flow: `POST https://api.helpscout.net/v2/
 
 ## Rate limits
 
-Limits are per account and plan-dependent; the API returns `429` with `X-RateLimit-Retry-After` when throttled. Reads count as 1 request, writes as 2 (this CLI is read-only).
+Limits are per account and plan-dependent; the API returns `429` with `X-RateLimit-Retry-After` when throttled. Reads count as 1 request, writes as 2 (`close` is the only write this CLI does).
 
 ## Tests
 

@@ -1,6 +1,7 @@
 package main
 
 import (
+	"bytes"
 	"encoding/json"
 	"flag"
 	"fmt"
@@ -50,6 +51,8 @@ func main() {
 		runConversations(args)
 	case "show":
 		runShow(args)
+	case "close":
+		runClose(args)
 	default:
 		fmt.Fprintf(os.Stderr, "unknown command: %s\n\n", cmd)
 		usage()
@@ -65,6 +68,7 @@ Commands:
   latest [flags]                   Latest support tickets, newest first
   conversations [flags]            List conversations with full filters
   show <id> [--json]               Show one conversation with its threads
+  close <id>                       Close a ticket (reopen with --status=active)
 
 Latest flags:
   --mailbox=ID                     Filter by inbox ID (comma-separated for multiple)
@@ -186,6 +190,10 @@ func (e *httpError) Error() string {
 }
 
 func get(path string, query url.Values) ([]byte, error) {
+	return request(http.MethodGet, path, query, nil)
+}
+
+func request(method, path string, query url.Values, payload []byte) ([]byte, error) {
 	token := cachedToken()
 	usedCache := token != ""
 	if !usedCache {
@@ -196,7 +204,7 @@ func get(path string, query url.Values) ([]byte, error) {
 		}
 	}
 
-	body, status, err := doGet(token, path, query)
+	body, status, err := doRequest(method, token, path, query, payload)
 	if err != nil {
 		return nil, err
 	}
@@ -207,7 +215,7 @@ func get(path string, query url.Values) ([]byte, error) {
 		if err != nil {
 			return nil, err
 		}
-		body, status, err = doGet(token, path, query)
+		body, status, err = doRequest(method, token, path, query, payload)
 		if err != nil {
 			return nil, err
 		}
@@ -218,17 +226,24 @@ func get(path string, query url.Values) ([]byte, error) {
 	return body, nil
 }
 
-func doGet(token, path string, query url.Values) ([]byte, int, error) {
+func doRequest(method, token, path string, query url.Values, payload []byte) ([]byte, int, error) {
 	u := apiBase + path
 	if query != nil {
 		u += "?" + query.Encode()
 	}
-	req, err := http.NewRequest("GET", u, nil)
+	var reader io.Reader
+	if payload != nil {
+		reader = bytes.NewReader(payload)
+	}
+	req, err := http.NewRequest(method, u, reader)
 	if err != nil {
 		return nil, 0, err
 	}
 	req.Header.Set("Authorization", "Bearer "+token)
 	req.Header.Set("Accept", "application/json")
+	if payload != nil {
+		req.Header.Set("Content-Type", "application/json")
+	}
 
 	resp, err := http.DefaultClient.Do(req)
 	if err != nil {
@@ -480,6 +495,28 @@ func runShow(args []string) {
 		fmt.Printf("--- %s | %s | %s ---\n%s\n\n",
 			t.Type, authorLabel(t), t.CreatedAt.Local().Format("2006-01-02 15:04"), body)
 	}
+}
+
+func runClose(args []string) {
+	fs := flag.NewFlagSet("close", flag.ExitOnError)
+	status := fs.String("status", "closed", "target status: closed|active|open|pending|spam")
+	if err := fs.Parse(args); err != nil {
+		die(err)
+	}
+	id := fs.Arg(0)
+	if id == "" {
+		die(fmt.Errorf("usage: helpscout close <conversation-id> [--status=closed]"))
+	}
+
+	payload, _ := json.Marshal(map[string]string{
+		"op":    "replace",
+		"path":  "/status",
+		"value": *status,
+	})
+	if _, err := request(http.MethodPatch, "/conversations/"+id, nil, payload); err != nil {
+		die(err)
+	}
+	fmt.Printf("conversation %s → %s\n", id, *status)
 }
 
 type thread struct {

@@ -26,12 +26,13 @@ Access tokens last 2 days and Help Scout asks that you only mint a new one after
 - `latest [--mailbox --status --limit --json]` — GET `/v2/conversations` sorted `createdAt desc`, default `--status=all --limit=10`
 - `conversations [...latest flags, --tag --assigned-to --modified-since --query --sort --order]` — full filter passthrough
 - `show <id> [--json]` — GET `/v2/conversations/{id}?embed=threads`; renders threads as plain text (HTML stripped), oldest first
+- `close <id> [--status=closed]` — PATCH `/v2/conversations/{id}` with a JSON Patch `replace /status` op; `--status=active` reopens
 
 `latest`/`conversations` paginate server pages until `--limit` rows are collected. `--json` prints the raw conversation objects (a JSON array), so nothing is lost versus the API response.
 
 ## Known gaps
 
-- **Read-only.** No reply/note/status-change endpoints. Write requests also count double against the rate limit — keep it read-only unless there's a real need.
+- **Nearly read-only.** `close` (status change) is the only write; there are no reply/note endpoints. Write requests count double against the rate limit — think twice before adding more writes.
 - **No 429 backoff.** The API returns `X-RateLimit-Retry-After` on throttle; the CLI just surfaces the error. Interactive use won't hit limits (they're hundreds of requests/minute per account).
 - **`show` takes the conversation `id`, not the ticket `number`.** The `id` is the first column's source (`latest --json` shows both). Lookup by number: `conversations` + API's `number` param isn't wired to a flag yet.
 - **HTML stripping is regex-based** — good enough for email bodies, not a real HTML parser. `--json` has the original markup.
