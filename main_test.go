@@ -160,6 +160,50 @@ func TestCloseSendsStatusPatch(t *testing.T) {
 	}
 }
 
+func TestCreateDraftPostsDraftReplyAndReturnsHeaders(t *testing.T) {
+	var gotMethod, gotPath string
+	var got struct {
+		Subject   string `json:"subject"`
+		Type      string `json:"type"`
+		MailboxID int    `json:"mailboxId"`
+		Customer  struct {
+			Email string `json:"email"`
+		} `json:"customer"`
+		Threads []struct {
+			Type  string `json:"type"`
+			Text  string `json:"text"`
+			Draft bool   `json:"draft"`
+		} `json:"threads"`
+	}
+	_, _ = newTestServer(t, func(w http.ResponseWriter, r *http.Request) {
+		gotMethod = r.Method
+		gotPath = r.URL.Path
+		if err := json.NewDecoder(r.Body).Decode(&got); err != nil {
+			t.Fatal(err)
+		}
+		w.Header().Set("Resource-ID", "123")
+		w.Header().Set("Web-Location", "https://secure.helpscout.net/conversation/123/89")
+		w.WriteHeader(http.StatusCreated)
+	})
+
+	id, webURL, err := createDraft(293809, draftCustomer{Email: "jane@example.com"}, "Hello", "<p>Hi Jane</p>")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if gotMethod != http.MethodPost || gotPath != "/conversations" {
+		t.Errorf("request = %s %s, want POST /conversations", gotMethod, gotPath)
+	}
+	if got.Subject != "Hello" || got.Type != "email" || got.MailboxID != 293809 || got.Customer.Email != "jane@example.com" {
+		t.Errorf("unexpected conversation fields: %+v", got)
+	}
+	if len(got.Threads) != 1 || got.Threads[0].Type != "reply" || !got.Threads[0].Draft || got.Threads[0].Text != "<p>Hi Jane</p>" {
+		t.Errorf("want one draft reply thread, got %+v", got.Threads)
+	}
+	if id != "123" || webURL != "https://secure.helpscout.net/conversation/123/89" {
+		t.Errorf("id, webURL = %q, %q", id, webURL)
+	}
+}
+
 func TestPrintConversationTable(t *testing.T) {
 	raw := json.RawMessage(`{
 		"id": 2513,

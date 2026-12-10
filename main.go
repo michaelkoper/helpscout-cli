@@ -53,6 +53,8 @@ func main() {
 		runShow(args)
 	case "close":
 		runClose(args)
+	case "create":
+		runCreate(args)
 	default:
 		fmt.Fprintf(os.Stderr, "unknown command: %s\n\n", cmd)
 		usage()
@@ -69,6 +71,7 @@ Commands:
   conversations [flags]            List conversations with full filters
   show <id> [--json]               Show one conversation with its threads
   close <id>                       Close a ticket (reopen with --status=active)
+  create [flags]                   Start a conversation with a draft reply (not sent)
 
 Latest flags:
   --mailbox=ID                     Filter by inbox ID (comma-separated for multiple)
@@ -83,6 +86,13 @@ Conversations flags (all of the above, plus):
   --query=QUERY                    Advanced search query, e.g. (subject:"refund")
   --sort=createdAt                 createdAt|modifiedAt|number|status|subject|waitingSince|...
   --order=desc                     desc|asc
+
+Create flags:
+  --mailbox=ID                     Inbox ID (required)
+  --to=EMAIL                       Customer email (required)
+  --subject=TEXT                   Subject (required)
+  --body-file=FILE                 Reply as HTML, - for stdin (required)
+  --first-name, --last-name        Customer name, used only for a new customer
 
 Auth:
   Set HELPSCOUT_APP_ID and HELPSCOUT_APP_SECRET in the environment or in a
@@ -194,39 +204,46 @@ func get(path string, query url.Values) ([]byte, error) {
 }
 
 func request(method, path string, query url.Values, payload []byte) ([]byte, error) {
+	body, _, err := requestWithHeader(method, path, query, payload)
+	return body, err
+}
+
+// requestWithHeader is request plus the response headers, for writes whose
+// result is only in the headers (Resource-ID, Web-Location on a 201).
+func requestWithHeader(method, path string, query url.Values, payload []byte) ([]byte, http.Header, error) {
 	token := cachedToken()
 	usedCache := token != ""
 	if !usedCache {
 		var err error
 		token, err = fetchToken()
 		if err != nil {
-			return nil, err
+			return nil, nil, err
 		}
 	}
 
-	body, status, err := doRequest(method, token, path, query, payload)
+	body, header, status, err := doRequest(method, token, path, query, payload)
 	if err != nil {
-		return nil, err
+		return nil, nil, err
 	}
 	// A cached token can be revoked server-side before it expires; retry once fresh.
 	if status == http.StatusUnauthorized && usedCache {
 		clearTokenCache()
 		token, err = fetchToken()
 		if err != nil {
-			return nil, err
+			return nil, nil, err
 		}
-		body, status, err = doRequest(method, token, path, query, payload)
+		body, header, status, err = doRequest(method, token, path, query, payload)
 		if err != nil {
-			return nil, err
+			return nil, nil, err
 		}
 	}
 	if status >= 400 {
-		return nil, &httpError{status, strings.TrimSpace(string(body))}
+		return nil, nil, &httpError{status, strings.TrimSpace(string(body))}
 	}
-	return body, nil
+	return body, header, nil
 }
 
-func doRequest(method, token, path string, query url.Values, payload []byte) ([]byte, int, error) {
+func doRequest(method, token, path string, query url.Values, payload []byte) ([]byte, http.Header, int, error) {
 	u := apiBase + path
 	if query != nil {
 		u += "?" + query.Encode()
@@ -237,7 +254,7 @@ func doRequest(method, token, path string, query url.Values, payload []byte) ([]
 	}
 	req, err := http.NewRequest(method, u, reader)
 	if err != nil {
-		return nil, 0, err
+		return nil, nil, 0, err
 	}
 	req.Header.Set("Authorization", "Bearer "+token)
 	req.Header.Set("Accept", "application/json")
@@ -247,14 +264,14 @@ func doRequest(method, token, path string, query url.Values, payload []byte) ([]
 
 	resp, err := http.DefaultClient.Do(req)
 	if err != nil {
-		return nil, 0, err
+		return nil, nil, 0, err
 	}
 	defer resp.Body.Close()
 	body, err := io.ReadAll(resp.Body)
 	if err != nil {
-		return nil, 0, err
+		return nil, nil, 0, err
 	}
-	return body, resp.StatusCode, nil
+	return body, resp.Header, resp.StatusCode, nil
 }
 
 // --- commands ---
@@ -517,6 +534,74 @@ func runClose(args []string) {
 		die(err)
 	}
 	fmt.Printf("conversation %s → %s\n", id, *status)
+}
+
+// runCreate starts a conversation whose only thread is a draft reply, so
+// nothing is emailed until someone reviews it and clicks Send in Help Scout.
+func runCreate(args []string) {
+	fs := flag.NewFlagSet("create", flag.ExitOnError)
+	mailbox := fs.Int("mailbox", 0, "inbox ID (see `helpscout mailboxes`)")
+	to := fs.String("to", "", "customer email")
+	firstName := fs.String("first-name", "", "customer first name (used only for a new customer)")
+	lastName := fs.String("last-name", "", "customer last name (used only for a new customer)")
+	subject := fs.String("subject", "", "conversation subject")
+	bodyFile := fs.String("body-file", "", "file with the reply as HTML, - for stdin")
+	if err := fs.Parse(args); err != nil {
+		die(err)
+	}
+	if *mailbox == 0 || *to == "" || *subject == "" || *bodyFile == "" {
+		die(fmt.Errorf("usage: helpscout create --mailbox=ID --to=EMAIL --subject=TEXT --body-file=FILE [--first-name --last-name]"))
+	}
+
+	var text []byte
+	var err error
+	if *bodyFile == "-" {
+		text, err = io.ReadAll(os.Stdin)
+	} else {
+		text, err = os.ReadFile(*bodyFile)
+	}
+	if err != nil {
+		die(err)
+	}
+
+	c := draftCustomer{Email: *to, FirstName: *firstName, LastName: *lastName}
+	id, webURL, err := createDraft(*mailbox, c, *subject, strings.TrimSpace(string(text)))
+	if err != nil {
+		die(err)
+	}
+	fmt.Printf("draft conversation %s created (not sent): %s\n", id, webURL)
+}
+
+type draftCustomer struct {
+	Email     string `json:"email"`
+	FirstName string `json:"firstName,omitempty"`
+	LastName  string `json:"lastName,omitempty"`
+}
+
+// createDraft POSTs a new email conversation with one draft reply thread and
+// returns the conversation id and its Help Scout URL from the 201 headers.
+func createDraft(mailbox int, c draftCustomer, subject, text string) (id, webURL string, err error) {
+	payload, err := json.Marshal(map[string]any{
+		"subject":   subject,
+		"type":      "email",
+		"mailboxId": mailbox,
+		"status":    "active",
+		"customer":  c,
+		"threads": []map[string]any{{
+			"type":     "reply",
+			"customer": c,
+			"text":     text,
+			"draft":    true,
+		}},
+	})
+	if err != nil {
+		return "", "", err
+	}
+	_, header, err := requestWithHeader(http.MethodPost, "/conversations", nil, payload)
+	if err != nil {
+		return "", "", err
+	}
+	return header.Get("Resource-ID"), header.Get("Web-Location"), nil
 }
 
 type thread struct {

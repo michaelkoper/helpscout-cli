@@ -27,12 +27,13 @@ Access tokens last 2 days and Help Scout asks that you only mint a new one after
 - `conversations [...latest flags, --tag --assigned-to --modified-since --query --sort --order]` — full filter passthrough
 - `show <id> [--json]` — GET `/v2/conversations/{id}?embed=threads`; renders threads as plain text (HTML stripped), oldest first
 - `close <id> [--status=closed]` — PATCH `/v2/conversations/{id}` with a JSON Patch `replace /status` op; `--status=active` reopens
+- `create --mailbox --to --subject --body-file [--first-name --last-name]` — POST `/v2/conversations` (type `email`) with one `reply` thread marked `draft: true`, so nothing is emailed until someone clicks Send in Help Scout. Prints the id and `Web-Location` from the 201 headers (`requestWithHeader`). Body is HTML; `--body-file=-` reads stdin. Draft-only on purpose: no flag to send directly
 
 `latest`/`conversations` paginate server pages until `--limit` rows are collected. `--json` prints the raw conversation objects (a JSON array), so nothing is lost versus the API response.
 
 ## Known gaps
 
-- **Nearly read-only.** `close` (status change) is the only write; there are no reply/note endpoints. Write requests count double against the rate limit — think twice before adding more writes.
+- **Nearly read-only.** `close` (status change) and `create` (draft conversation) are the only writes; there are no reply/note endpoints on existing conversations. Write requests count double against the rate limit — think twice before adding more writes.
 - **No 429 backoff.** The API returns `X-RateLimit-Retry-After` on throttle; the CLI just surfaces the error. Interactive use won't hit limits (they're hundreds of requests/minute per account).
 - **`show` takes the conversation `id`, not the ticket `number`.** The `id` is the first column's source (`latest --json` shows both). Lookup by number: `conversations` + API's `number` param isn't wired to a flag yet.
 - **HTML stripping is regex-based** — good enough for email bodies, not a real HTML parser. `--json` has the original markup.
