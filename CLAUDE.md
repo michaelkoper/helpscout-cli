@@ -27,6 +27,7 @@ Access tokens last 2 days and Help Scout asks that you only mint a new one after
 - `conversations [...latest flags, --tag --assigned-to --modified-since --query --sort --order]` — full filter passthrough
 - `show <id> [--json]` — GET `/v2/conversations/{id}?embed=threads`; renders threads as plain text (HTML stripped), oldest first
 - `close <id> [--status=closed]` — PATCH `/v2/conversations/{id}` with a JSON Patch `replace /status` op; `--status=active` reopens
+- `source <id> [thread-id]` — GET `/v2/conversations/{id}/threads/{threadId}/original-source`, prints the `original` RFC 822 text (headers + MIME). Without a thread id it takes the oldest `customer` thread. Read-only; used by the nusii-landing `helpscout-sweep` skill for Authentication-Results, Reply-To and List-Unsubscribe
 - `create --mailbox --to --subject --body-file [--first-name --last-name]` — POST `/v2/conversations` (type `email`) with one `reply` thread marked `draft: true`, so nothing is emailed until someone clicks Send in Help Scout. Prints the id and `Web-Location` from the 201 headers (`requestWithHeader`). Body is HTML; `--body-file=-` reads stdin. Draft-only on purpose: no flag to send directly
 
 `latest`/`conversations` paginate server pages until `--limit` rows are collected. `--json` prints the raw conversation objects (a JSON array), so nothing is lost versus the API response.
@@ -40,7 +41,7 @@ Access tokens last 2 days and Help Scout asks that you only mint a new one after
 
 ## Architecture
 
-Single `main.go`, stdlib + `godotenv` only (same style as the Fathom and GSC CLI siblings). Subcommand dispatch via `os.Args[1]` + per-command `flag.NewFlagSet`; `newListFlags` shares `--mailbox/--status/--limit/--json` between `latest` and `conversations`. Responses are HAL JSON — conversations are kept as `json.RawMessage` and only the table columns are typed. Keep it flat — no cobra/viper.
+Single `main.go`, stdlib + `godotenv` only (same style as the Fathom and GSC CLI siblings). Subcommand dispatch via `os.Args[1]` + per-command `flag.NewFlagSet`; commands with a positional id parse through `parseInterspersed`, so flags work before or after the id (plain `fs.Parse` stops at the first positional and silently drops `close 123 --status=active`'s flag); `newListFlags` shares `--mailbox/--status/--limit/--json` between `latest` and `conversations`. Responses are HAL JSON — conversations are kept as `json.RawMessage` and only the table columns are typed. Keep it flat — no cobra/viper.
 
 `main_test.go` covers token caching, the 401 retry, pagination, and rendering via `httptest` — `apiBase`/`tokenURL`/`cacheDir` are vars so tests can point them at the fake server.
 

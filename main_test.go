@@ -3,6 +3,7 @@ package main
 import (
 	"bytes"
 	"encoding/json"
+	"flag"
 	"fmt"
 	"io"
 	"net/http"
@@ -255,5 +256,51 @@ func TestTruncate(t *testing.T) {
 	got := truncate(long, 60)
 	if len([]rune(got)) != 60 || !strings.HasSuffix(got, "…") {
 		t.Errorf("truncate long = %q (%d runes)", got, len([]rune(got)))
+	}
+}
+
+func TestParseInterspersedReadsFlagsAfterTheID(t *testing.T) {
+	for _, args := range [][]string{
+		{"2513", "--status=active"},
+		{"--status=active", "2513"},
+	} {
+		fs := flag.NewFlagSet("close", flag.ContinueOnError)
+		status := fs.String("status", "closed", "")
+		pos, err := parseInterspersed(fs, args)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if *status != "active" || len(pos) != 1 || pos[0] != "2513" {
+			t.Errorf("%v: status = %q, positionals = %v; want active, [2513]", args, *status, pos)
+		}
+	}
+}
+
+func TestFetchSourceDefaultsToFirstCustomerThread(t *testing.T) {
+	var sourcePath string
+	_, _ = newTestServer(t, func(w http.ResponseWriter, r *http.Request) {
+		switch {
+		case r.URL.Path == "/conversations/7":
+			fmt.Fprint(w, `{"_embedded":{"threads":[
+				{"id":30,"type":"customer","createdAt":"2026-12-09T10:00:00Z"},
+				{"id":20,"type":"note","createdAt":"2026-12-08T09:00:00Z"},
+				{"id":10,"type":"customer","createdAt":"2026-12-08T10:00:00Z"}]}}`)
+		case strings.HasSuffix(r.URL.Path, "/original-source"):
+			sourcePath = r.URL.Path
+			fmt.Fprint(w, `{"original":"From: a@example.com\r\nList-Unsubscribe: <https://example.com/u>\r\n\r\nHi"}`)
+		default:
+			http.NotFound(w, r)
+		}
+	})
+
+	src, err := fetchSource("7", "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if sourcePath != "/conversations/7/threads/10/original-source" {
+		t.Errorf("fetched %s, want the oldest customer thread (10)", sourcePath)
+	}
+	if !strings.Contains(src, "List-Unsubscribe: <https://example.com/u>") {
+		t.Errorf("source = %q", src)
 	}
 }

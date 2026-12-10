@@ -31,6 +31,7 @@ go build -o helpscout .
 ./helpscout show 2513 --json                  # raw JSON, threads embedded
 ./helpscout close 2513                        # close a ticket
 ./helpscout close 2513 --status=active        # ...or reopen it
+./helpscout source 2513                       # original email: headers (SPF/DKIM/DMARC, List-Unsubscribe) + MIME
 ./helpscout create --mailbox=123 --to=jane@example.com --subject="Hello" --body-file=reply.html
                                               # new conversation with a DRAFT reply (not sent)
 

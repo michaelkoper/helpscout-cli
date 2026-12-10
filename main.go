@@ -53,6 +53,8 @@ func main() {
 		runShow(args)
 	case "close":
 		runClose(args)
+	case "source":
+		runSource(args)
 	case "create":
 		runCreate(args)
 	default:
@@ -71,6 +73,8 @@ Commands:
   conversations [flags]            List conversations with full filters
   show <id> [--json]               Show one conversation with its threads
   close <id>                       Close a ticket (reopen with --status=active)
+  source <id> [thread-id]          Original email (headers + MIME) of a thread,
+                                   by default the first customer thread
   create [flags]                   Start a conversation with a draft reply (not sent)
 
 Latest flags:
@@ -466,16 +470,35 @@ func truncate(s string, n int) string {
 	return string(r[:n-1]) + "…"
 }
 
+// parseInterspersed parses flags placed before or after the positional
+// arguments and returns the positionals. Go's flag package stops at the first
+// positional, so without this "close 123 --status=active" silently ignored
+// --status and closed the ticket.
+func parseInterspersed(fs *flag.FlagSet, args []string) ([]string, error) {
+	var pos []string
+	for {
+		if err := fs.Parse(args); err != nil {
+			return nil, err
+		}
+		if fs.NArg() == 0 {
+			return pos, nil
+		}
+		pos = append(pos, fs.Arg(0))
+		args = fs.Args()[1:]
+	}
+}
+
 func runShow(args []string) {
 	fs := flag.NewFlagSet("show", flag.ExitOnError)
 	jsonOut := fs.Bool("json", false, "print raw JSON instead of rendered text")
-	if err := fs.Parse(args); err != nil {
+	pos, err := parseInterspersed(fs, args)
+	if err != nil {
 		die(err)
 	}
-	id := fs.Arg(0)
-	if id == "" {
+	if len(pos) == 0 {
 		die(fmt.Errorf("usage: helpscout show <conversation-id>"))
 	}
+	id := pos[0]
 
 	body, err := get("/conversations/"+id, url.Values{"embed": {"threads"}})
 	if err != nil {
@@ -517,13 +540,14 @@ func runShow(args []string) {
 func runClose(args []string) {
 	fs := flag.NewFlagSet("close", flag.ExitOnError)
 	status := fs.String("status", "closed", "target status: closed|active|open|pending|spam")
-	if err := fs.Parse(args); err != nil {
+	pos, err := parseInterspersed(fs, args)
+	if err != nil {
 		die(err)
 	}
-	id := fs.Arg(0)
-	if id == "" {
+	if len(pos) == 0 {
 		die(fmt.Errorf("usage: helpscout close <conversation-id> [--status=closed]"))
 	}
+	id := pos[0]
 
 	payload, _ := json.Marshal(map[string]string{
 		"op":    "replace",
@@ -534,6 +558,71 @@ func runClose(args []string) {
 		die(err)
 	}
 	fmt.Printf("conversation %s → %s\n", id, *status)
+}
+
+// runSource prints a thread's original email as received (RFC 822 headers and
+// MIME body). The JSON API leaves out the headers that tell a real sender from
+// a spoofed one (Authentication-Results, Received-SPF, Reply-To) and the
+// List-Unsubscribe ones. Read-only.
+func runSource(args []string) {
+	fs := flag.NewFlagSet("source", flag.ExitOnError)
+	pos, err := parseInterspersed(fs, args)
+	if err != nil {
+		die(err)
+	}
+	if len(pos) == 0 {
+		die(fmt.Errorf("usage: helpscout source <conversation-id> [thread-id]"))
+	}
+	threadID := ""
+	if len(pos) > 1 {
+		threadID = pos[1]
+	}
+	src, err := fetchSource(pos[0], threadID)
+	if err != nil {
+		die(err)
+	}
+	fmt.Print(src)
+}
+
+// fetchSource returns the original email of a thread. An empty threadID means
+// the conversation's first customer thread (the email that opened it).
+func fetchSource(convID, threadID string) (string, error) {
+	if threadID == "" {
+		body, err := get("/conversations/"+convID, url.Values{"embed": {"threads"}})
+		if err != nil {
+			return "", err
+		}
+		var conv struct {
+			Embedded struct {
+				Threads []thread `json:"threads"`
+			} `json:"_embedded"`
+		}
+		if err := json.Unmarshal(body, &conv); err != nil {
+			return "", err
+		}
+		threads := conv.Embedded.Threads
+		sort.Slice(threads, func(i, j int) bool { return threads[i].CreatedAt.Before(threads[j].CreatedAt) })
+		for _, t := range threads {
+			if t.Type == "customer" {
+				threadID = fmt.Sprint(t.ID)
+				break
+			}
+		}
+		if threadID == "" {
+			return "", fmt.Errorf("conversation %s has no customer thread", convID)
+		}
+	}
+	body, err := get("/conversations/"+convID+"/threads/"+threadID+"/original-source", nil)
+	if err != nil {
+		return "", err
+	}
+	var resp struct {
+		Original string `json:"original"`
+	}
+	if err := json.Unmarshal(body, &resp); err != nil {
+		return "", fmt.Errorf("parsing original source: %w", err)
+	}
+	return resp.Original, nil
 }
 
 // runCreate starts a conversation whose only thread is a draft reply, so
